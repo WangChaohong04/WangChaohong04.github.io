@@ -645,7 +645,8 @@
         width: 100%;
         max-width: 620px;
         aspect-ratio: 1;
-        background-image: url("./sprite-clean.webp");
+        /* 每帧 288px（原 384px）：文件 2.9MB → 1.1MB，解码后显存约 74MB → 42MB。 */
+        background-image: url("./sprite-cat-288.webp");
         background-repeat: no-repeat;
         background-size: 1800% 700%;
         background-position: 70.58823529411765% 0%;
@@ -711,6 +712,14 @@
       } = {}) {
         const canvas = document.getElementById(canvasId);
         const context = canvas.getContext('2d', { alpha: false });
+        // 性能关键：所有需要模糊的柔光（星云、光斑、轨迹光晕、旋涡）先画进 1/4 分辨率的离屏画布，
+        // 整层只做一次模糊，再放大叠回主画布。原来每个光斑单独 blur，移动鼠标时每帧上百次全屏级模糊，
+        // M1 上会掉到 15–20fps。所有图层都用 screen 叠加，顺序无关，所以分层后观感一致。
+        const glowScale = 0.25;
+        const glowCanvas = document.createElement('canvas');
+        const glowContext = glowCanvas.getContext('2d');
+        const blurCanvas = document.createElement('canvas');
+        const blurContext = blurCanvas.getContext('2d');
         const simplex = new SimplexNoise();
         const pointer = { x: 0, y: 0, easedX: 0, easedY: 0, active: false, lastMovedAt: 0 };
         const trails = [];
@@ -786,6 +795,12 @@
           canvas.style.width = `${width}px`;
           canvas.style.height = `${height}px`;
           context.setTransform(devicePixelRatio, 0, 0, devicePixelRatio, 0, 0);
+          [glowCanvas, blurCanvas].forEach((layer) => {
+            layer.width = Math.max(1, Math.ceil(width * glowScale));
+            layer.height = Math.max(1, Math.ceil(height * glowScale));
+          });
+          // 光雾层沿用 CSS 像素坐标作画，由 transform 统一缩到 1/4。
+          glowContext.setTransform(glowScale, 0, 0, glowScale, 0, 0);
         }
 
         function setPointer(x, y) {
@@ -821,19 +836,20 @@
               });
             }
           }
-          while (sparkles.length > 60) sparkles.shift();
-          while (trails.length > 16) trails.shift();
+          // 帧率提升后采样更密；上限按比例放大，保持原来在 15–20fps 下看到的拖尾长度。
+          while (sparkles.length > 120) sparkles.shift();
+          while (trails.length > 40) trails.shift();
         }
 
-        function drawGlow(x, y, radius, color, alpha) {
-          const gradient = context.createRadialGradient(x, y, 0, x, y, radius);
+        function drawGlow(x, y, radius, color, alpha, target = context) {
+          const gradient = target.createRadialGradient(x, y, 0, x, y, radius);
           gradient.addColorStop(0, `${color}${Math.round(alpha * 255).toString(16).padStart(2, '0')}`);
           gradient.addColorStop(0.42, `${color}${Math.round(alpha * 130).toString(16).padStart(2, '0')}`);
           gradient.addColorStop(1, `${color}00`);
-          context.fillStyle = gradient;
-          context.beginPath();
-          context.arc(x, y, radius, 0, Math.PI * 2);
-          context.fill();
+          target.fillStyle = gradient;
+          target.beginPath();
+          target.arc(x, y, radius, 0, Math.PI * 2);
+          target.fill();
         }
 
         function drawStar(x, y, radius, color, alpha) {
@@ -848,8 +864,7 @@
         function drawAmbientSky(now) {
           context.save();
           context.globalCompositeOperation = 'screen';
-          context.filter = `blur(${Math.max(34, Math.min(width, height) * .055)}px)`;
-          // 三团极淡但可感知的蓝紫星云，只做空间层次，不进入文字中心区。
+          // 三团极淡但可感知的蓝紫星云，只做空间层次，不进入文字中心区；画进光雾层统一模糊。
           const nebulae = [
             { x: .11, y: .18, radius: .4, color: '#1a5fff', period: 39000, phase: .2 },
             { x: .88, y: .23, radius: .37, color: '#6f3dff', period: 45000, phase: 1.8 },
@@ -857,9 +872,8 @@
           ];
           nebulae.forEach((nebula) => {
             const drift = Math.sin(now / nebula.period * Math.PI * 2 + nebula.phase);
-            drawGlow(width * nebula.x + drift * 28, height * nebula.y + Math.cos(now / nebula.period * Math.PI * 2 + nebula.phase) * 20, width * nebula.radius, nebula.color, .058);
+            drawGlow(width * nebula.x + drift * 28, height * nebula.y + Math.cos(now / nebula.period * Math.PI * 2 + nebula.phase) * 20, width * nebula.radius, nebula.color, .058, glowContext);
           });
-          context.filter = 'none';
           ambientStars.forEach((star) => {
             const pulse = reducedMotion || !star.twinkle ? 1 : .72 + .28 * Math.sin(now / star.duration * Math.PI * 2 + star.phase);
             const x = star.x * width;
@@ -927,11 +941,13 @@
           if (life <= 0) return;
           const baseAngle = trail.seed * 0.37 + index * 0.18;
           const swirlScale = 18 + (index % 5) * 7;
-          context.save();
-          context.globalCompositeOperation = 'screen';
-          context.lineCap = 'round';
+          // 旋涡原本就处在模糊滤镜下，呈现为柔和光雾，所以同样画进光雾层。
+          const target = glowContext;
+          target.save();
+          target.globalCompositeOperation = 'screen';
+          target.lineCap = 'round';
           for (let strand = 0; strand < 3; strand += 1) {
-            context.beginPath();
+            target.beginPath();
             for (let step = 0; step <= 22; step += 1) {
               const progress = step / 22;
               const angle = baseAngle + progress * (2.15 + strand * .16) + now * .00012 * (strand % 2 ? -1 : 1);
@@ -939,14 +955,14 @@
               const turbulence = simplex.noise2D(trail.seed + strand * 9, progress * 3.4 + now * .00045) * 8 * progress;
               const x = trail.x + Math.cos(angle) * (radius + turbulence);
               const y = trail.y + Math.sin(angle) * (radius * .58 + turbulence * .6);
-              if (step === 0) context.moveTo(x, y); else context.lineTo(x, y);
+              if (step === 0) target.moveTo(x, y); else target.lineTo(x, y);
             }
-            context.strokeStyle = colors[(index + strand) % colors.length];
-            context.globalAlpha = .16 * life * (1 - strand * .18);
-            context.lineWidth = 1.2 + (2 - strand) * .55;
-            context.stroke();
+            target.strokeStyle = colors[(index + strand) % colors.length];
+            target.globalAlpha = .16 * life * (1 - strand * .18);
+            target.lineWidth = 1.2 + (2 - strand) * .55;
+            target.stroke();
           }
-          context.restore();
+          target.restore();
         }
 
         function render(now) {
@@ -963,6 +979,14 @@
           // 黑色基底上保留极淡星云与常驻星点；互动层仍只由鼠标唤醒。
           context.fillStyle = '#000';
           context.fillRect(0, 0, width, height);
+          // 光雾层每帧清空成黑色：screen 叠加时黑色等于"不变"。
+          glowContext.save();
+          glowContext.setTransform(1, 0, 0, 1, 0, 0);
+          glowContext.globalCompositeOperation = 'source-over';
+          glowContext.fillStyle = '#000';
+          glowContext.fillRect(0, 0, glowCanvas.width, glowCanvas.height);
+          glowContext.restore();
+          glowContext.globalCompositeOperation = 'screen';
           drawAmbientSky(now);
           drawMeteors(now);
 
@@ -973,7 +997,6 @@
           sparkles.splice(0, sparkles.length, ...liveSparkles);
           context.save();
           context.globalCompositeOperation = 'screen';
-          context.filter = `blur(${Math.max(18, Math.min(width, height) * 0.035)}px)`;
 
           // 大光斑受 eased mouse 牵引；鼠标停止后整体亮度在 1 秒内归零。
           blobs.forEach((blob, index) => {
@@ -984,7 +1007,7 @@
             const x = width * blob.x + noiseX + pullX * 0.16;
             const y = height * blob.y + noiseY + pullY * 0.16;
             const radius = Math.min(width, height) * blob.radius * (0.78 + simplex.noise2D(blob.phase, now * speed) * 0.12);
-            drawGlow(x, y, radius, blob.color, 0.18 * recentActivity);
+            if (recentActivity > 0) drawGlow(x, y, radius, blob.color, 0.18 * recentActivity, glowContext);
           });
 
           // 星点与光晕共享同一条短暂轨迹，停止移动后最多 2 秒回到纯黑。
@@ -997,10 +1020,8 @@
             const twinkle = 0.72 + simplex.noise2D(star.phase, now * speed * 2.2) * 0.18;
             const x = star.x * width;
             const y = star.y * height;
-            drawGlow(x, y, star.radius * 10, star.color, 0.18 * star.revealPower * remaining);
-            context.filter = 'none';
+            drawGlow(x, y, star.radius * 10, star.color, 0.18 * star.revealPower * remaining, glowContext);
             drawStar(x, y, star.radius, star.color, 0.72 * star.revealPower * remaining * twinkle);
-            context.filter = `blur(${Math.max(18, Math.min(width, height) * 0.035)}px)`;
           });
 
           // 鼠标轨迹是短暂的流体尾迹，超过 1000ms 会完全清除回黑色。
@@ -1010,16 +1031,23 @@
             const color = colors[index % colors.length];
             const wobble = simplex.noise2D(trail.seed, now * speed * 1.6) * 14 * disturbance;
             const radius = (72 + (index % 4) * 16) * (0.65 + life * 0.7);
-            drawGlow(trail.x + wobble, trail.y - wobble * 0.45, radius, color, 0.20 * life);
+            drawGlow(trail.x + wobble, trail.y - wobble * 0.45, radius, color, 0.20 * life, glowContext);
             drawGalaxySwirl(trail, now, index);
           });
           liveSparkles.forEach((sparkle) => {
             const life = Math.max(0, 1 - (now - sparkle.createdAt) / trailLifetime);
-            drawGlow(sparkle.x, sparkle.y, 16 + sparkle.radius * 5, sparkle.color, 0.22 * life);
-            context.filter = 'none';
+            drawGlow(sparkle.x, sparkle.y, 16 + sparkle.radius * 5, sparkle.color, 0.22 * life, glowContext);
             drawStar(sparkle.x, sparkle.y, sparkle.radius * life, sparkle.color, 0.7 * life);
-            context.filter = `blur(${Math.max(18, Math.min(width, height) * 0.035)}px)`;
           });
+
+          // 整个光雾层只做一次模糊（在 1/4 分辨率上，半径同比缩小），再平滑放大，screen 叠回主画布。
+          blurContext.clearRect(0, 0, blurCanvas.width, blurCanvas.height);
+          blurContext.filter = `blur(${(Math.max(18, Math.min(width, height) * 0.035) * glowScale).toFixed(2)}px)`;
+          blurContext.drawImage(glowCanvas, 0, 0);
+          blurContext.filter = 'none';
+          context.imageSmoothingEnabled = true;
+          context.imageSmoothingQuality = 'high';
+          context.drawImage(blurCanvas, 0, 0, width, height);
           context.restore();
           requestAnimationFrame(render);
         }
@@ -1214,107 +1242,131 @@
         scene.add(butterflyMasterGroup);
         const butterflyParticles = [];
 
-        const cubic = (a, b, c, d, t) => {
-          const inverse = 1 - t;
-          return {
-            x: inverse ** 3 * a.x + 3 * inverse ** 2 * t * b.x + 3 * inverse * t ** 2 * c.x + t ** 3 * d.x,
-            y: inverse ** 3 * a.y + 3 * inverse ** 2 * t * b.y + 3 * inverse * t ** 2 * c.y + t ** 3 * d.y,
-          };
-        };
         const pushParticle = (x, y, side, phase, colorIndex, z = 0, hingeY = 0, wingType = 0) => {
           butterflyParticles.push({ x, y, z, side, phase, colorIndex, hingeY, wingType });
         };
-        const addCurve = (a, b, c, d, samples, side, phaseOffset, colorIndex, hingeY = 0, wingType = 0) => {
-          const sampleCount = Math.max(4, Math.round(samples * .62));
-          for (let index = 0; index < sampleCount; index += 1) {
-            const progress = index / Math.max(1, sampleCount - 1);
-            const point = cubic(a, b, c, d, progress);
-            const jitter = index % 3 === 0 ? (seeded(index + phaseOffset) - .5) * 1.1 : 0;
-            const depth = (seeded(index + phaseOffset * 3.17) - .5) * (wingType ? 1.8 : .8);
-            pushParticle(point.x + jitter, point.y + jitter, side, phaseOffset + index * .17, colorIndex + index % 2, depth, hingeY, wingType);
+
+        // 水晶蝴蝶：直线切面轮廓 + 从翅根放射的棱线 + 内圈"台面"切面，像一块切割过的宝石。
+        // 整体约 72 × 60px（旧版约 156 × 112px），尺寸接近真实蝴蝶。
+        // 坐标按右侧翅膀书写（x > 0），左侧由 mirror = -1 镜像生成。
+        const wingHingeX = 2;
+        // tone：轮廓 1、棱线 .72、内部填充 .42 —— 加色混合下越暗越"透明"，形成水晶的通透感。
+        const addEdge = (a, b, options) => {
+          const { mirror = 1, side = 0, phase = 0, hingeY = 0, wingType = 0, tone = 1, spacing = 2.6 } = options;
+          const count = Math.max(2, Math.round(Math.hypot(b.x - a.x, b.y - a.y) / spacing));
+          for (let index = 0; index <= count; index += 1) {
+            const t = index / count;
+            const depth = (seeded(index + phase * 3.17) - .5) * (wingType ? 1.2 : .6);
+            pushParticle(mirror * (a.x + (b.x - a.x) * t), a.y + (b.y - a.y) * t, side, phase + index * .17, 0, depth, hingeY, wingType);
+            butterflyParticles[butterflyParticles.length - 1].tone = tone;
           }
         };
-
-        // 正面展开的四翅构图：左右完全镜像，蝶身居中，动态尾流交给独立粒子池。
-        // 前翅约 1.6 x 1.2，后翅约 1.1 x 0.8（相对于身体长度 1.0）。
-        const wingPoint = (side, x, y) => ({ x: side * x, y });
-        const addFrontWing = (side, upper, wingType) => {
-          const hingeY = upper ? 8 : -7;
-          const phaseBase = (side > 0 ? 0 : 180) + (upper ? 11 : 211);
-          const colorBase = upper ? 1 : 2;
-          if (upper) {
-            // 前翅：根部向外上方展开，闭合轮廓由三段曲线和八条翅脉组成。
-            addCurve(wingPoint(side, 5, 7), wingPoint(side, 17, 26), wingPoint(side, 47, 72), wingPoint(side, 73, 67), 34, side, phaseBase, colorBase, hingeY, wingType);
-            addCurve(wingPoint(side, 73, 67), wingPoint(side, 78, 51), wingPoint(side, 70, 18), wingPoint(side, 57, 8), 28, side, phaseBase + 43, colorBase + 1, hingeY, wingType);
-            addCurve(wingPoint(side, 57, 8), wingPoint(side, 39, 2), wingPoint(side, 17, 3), wingPoint(side, 5, 7), 22, side, phaseBase + 79, colorBase + 2, hingeY, wingType);
-            for (let rib = 0; rib < 8; rib += 1) {
-              const t = rib / 7;
-              const endX = 16 + t * 52;
-              const endY = 18 + Math.sin(t * Math.PI * .88) * 47;
-              addCurve(wingPoint(side, 6, 8), wingPoint(side, 15 + t * 8, 17 + t * 9), wingPoint(side, endX - 7, endY - 9), wingPoint(side, endX, endY), 12, side, phaseBase + 100 + rib, rib % 3, hingeY, wingType);
-            }
-          } else {
-            // 后翅：更圆、更低，和前翅共同形成四瓣对称轮廓。
-            addCurve(wingPoint(side, 5, -7), wingPoint(side, 20, -12), wingPoint(side, 50, -26), wingPoint(side, 58, -39), 28, side, phaseBase, colorBase, hingeY, wingType);
-            addCurve(wingPoint(side, 58, -39), wingPoint(side, 56, -53), wingPoint(side, 35, -59), wingPoint(side, 9, -48), 24, side, phaseBase + 37, colorBase + 1, hingeY, wingType);
-            addCurve(wingPoint(side, 9, -48), wingPoint(side, 4, -35), wingPoint(side, 3, -17), wingPoint(side, 5, -7), 18, side, phaseBase + 69, colorBase + 2, hingeY, wingType);
-            for (let rib = 0; rib < 6; rib += 1) {
-              const t = rib / 5;
-              const endX = 12 + t * 39;
-              const endY = -15 - Math.sin(t * Math.PI * .9) * 31;
-              addCurve(wingPoint(side, 6, -7), wingPoint(side, 15 + t * 8, -13 - t * 8), wingPoint(side, endX - 5, endY + 7), wingPoint(side, endX, endY), 11, side, phaseBase + 89 + rib, (rib + 1) % 3, hingeY, wingType);
-            }
-          }
-          const fillCount = upper ? 68 : 48;
-          for (let particle = 0; particle < fillCount; particle += 1) {
-            const progress = seeded(particle + (upper ? 701 : 801) + (side > 0 ? 0 : 23));
-            const depthJitter = (seeded(particle + 901 + (upper ? 0 : 73)) - .5) * (upper ? 2.8 : 2.2);
-            const x = 7 + progress * (upper ? 60 : 45);
-            const centerY = upper ? 8 + Math.sin(progress * Math.PI * .9) * 46 : -7 - Math.sin(progress * Math.PI * .92) * 29;
-            const thickness = upper ? 3 + Math.sin(progress * Math.PI) * 11 : 3 + Math.sin(progress * Math.PI) * 9;
-            const y = centerY + (seeded(particle + 971 + (upper ? 0 : 29)) - .5) * thickness * 2;
-            pushParticle(side * x, y, side, particle * .19 + wingType, (particle % 3) + 1, depthJitter, hingeY, wingType);
-          }
+        const addLoop = (points, options) => {
+          points.forEach((point, index) => addEdge(point, points[(index + 1) % points.length], { ...options, phase: options.phase + index * 7 }));
         };
-        addFrontWing(-1, true, 1);
-        addFrontWing(1, true, 1);
-        addFrontWing(-1, false, 2);
-        addFrontWing(1, false, 2);
+        const insidePolygon = (x, y, points) => {
+          let inside = false;
+          for (let i = 0, j = points.length - 1; i < points.length; j = i, i += 1) {
+            const a = points[i];
+            const b = points[j];
+            if ((a.y > y) !== (b.y > y) && x < (b.x - a.x) * (y - a.y) / (b.y - a.y) + a.x) inside = !inside;
+          }
+          return inside;
+        };
+        const crystalWings = [
+          {
+            // 前翅：翅尖略尖、外缘斜切，像一枚拉长的宝石。
+            wingType: 1, hingeY: 3, span: 42, seed: 11,
+            outline: [{ x: 2, y: 3 }, { x: 11, y: 16 }, { x: 24, y: 27 }, { x: 33, y: 28 }, { x: 36, y: 22 }, { x: 33, y: 11 }, { x: 24, y: 3 }, { x: 12, y: 1 }],
+            ridges: [{ x: 24, y: 27 }, { x: 36, y: 22 }, { x: 33, y: 11 }],
+            table: [{ x: 10, y: 9 }, { x: 21, y: 19 }, { x: 29, y: 19 }, { x: 25, y: 9 }],
+            glints: [{ x: 33, y: 28 }, { x: 36, y: 22 }, { x: 21, y: 19 }],
+            fill: 16,
+          },
+          {
+            // 后翅：圆润的下翅，末端带一枚短尾突。
+            wingType: 2, hingeY: -2, span: 37, seed: 211,
+            outline: [{ x: 2, y: -1 }, { x: 15, y: -3 }, { x: 27, y: -9 }, { x: 28, y: -18 }, { x: 21, y: -26 }, { x: 13, y: -30 }, { x: 10, y: -36 }, { x: 7, y: -29 }, { x: 3, y: -17 }],
+            ridges: [{ x: 27, y: -9 }, { x: 21, y: -26 }, { x: 13, y: -30 }],
+            table: [{ x: 9, y: -7 }, { x: 19, y: -11 }, { x: 19, y: -19 }, { x: 10, y: -19 }],
+            glints: [{ x: 27, y: -9 }, { x: 10, y: -36 }, { x: 19, y: -19 }],
+            fill: 13,
+          },
+        ];
+        [-1, 1].forEach((mirror) => {
+          crystalWings.forEach((wing) => {
+            const base = { mirror, side: mirror, hingeY: wing.hingeY, wingType: wing.wingType };
+            const phaseBase = (mirror > 0 ? 0 : 180) + wing.seed;
+            const root = wing.outline[0];
+            addLoop(wing.outline, { ...base, phase: phaseBase, tone: 1, spacing: 2.6 });
+            // 棱线从翅根外侧 25% 处开始，避免所有线条在翅根汇成一团过曝的白光。
+            wing.ridges.forEach((point, index) => {
+              const start = { x: root.x + (point.x - root.x) * .25, y: root.y + (point.y - root.y) * .25 };
+              addEdge(start, point, { ...base, phase: phaseBase + 60 + index * 9, tone: .72, spacing: 3.4 });
+            });
+            addLoop(wing.table, { ...base, phase: phaseBase + 100, tone: .72, spacing: 3.4 });
+            // 内部稀疏填充：只保留落在轮廓内的点，营造半透明晶体内部的微光。
+            const xs = wing.outline.map((point) => point.x);
+            const ys = wing.outline.map((point) => point.y);
+            const [minX, maxX, minY, maxY] = [Math.min(...xs), Math.max(...xs), Math.min(...ys), Math.max(...ys)];
+            let filled = 0;
+            for (let attempt = 0; attempt < 400 && filled < wing.fill; attempt += 1) {
+              const x = minX + seeded(attempt + phaseBase * 5.3) * (maxX - minX);
+              const y = minY + seeded(attempt + phaseBase * 7.9 + 13) * (maxY - minY);
+              if (!insidePolygon(x, y, wing.outline)) continue;
+              pushParticle(mirror * x, y, mirror, phaseBase + 140 + filled * .19, 0, (seeded(attempt + 901) - .5) * 1.6, wing.hingeY, wing.wingType);
+              butterflyParticles[butterflyParticles.length - 1].tone = .42;
+              filled += 1;
+            }
+            // 切面顶点的高光：同一位置叠加白点，配合 shader 闪烁形成"晶体闪光"。
+            wing.glints.forEach((point, index) => {
+              pushParticle(mirror * point.x, point.y, mirror, phaseBase + 200 + index * 2.3, 0, 0, wing.hingeY, wing.wingType);
+              butterflyParticles[butterflyParticles.length - 1].glint = true;
+            });
+          });
+        });
 
-        // 居中的高亮蝶身与对称触角，保持正面轮廓清晰。
-        for (let index = 0; index < 34; index += 1) {
-          const bodyT = index / 33;
-          const bodyY = -31 + bodyT * 60;
-          const bodyWidth = 1.55 + Math.sin(bodyT * Math.PI) * 1.15;
-          pushParticle((seeded(index + 501) - .5) * bodyWidth, bodyY, 0, index * .21, 0, (seeded(index + 601) - .5) * 1.4, 0, 0);
+        // 细长蝶身 + 头部 + 两根末端带光点的触角。
+        addEdge({ x: 0, y: -15 }, { x: 0, y: 10 }, { phase: 401, tone: .8, spacing: 2.3 });
+        for (let index = 0; index < 4; index += 1) {
+          pushParticle((seeded(index + 951) - .5) * 2.6, 12 + (seeded(index + 971) - .5) * 2.6, 0, index * .19, 0, 0, 0, 0);
         }
-        for (let index = 0; index < 10; index += 1) {
-          pushParticle((seeded(index + 901) - .5) * 5, 27 + (seeded(index + 951) - .5) * 5, 0, index * .19, 0, (seeded(index + 981) - .5) * 1.2, 0, 0);
-        }
-        addCurve({ x: -2, y: 27 }, { x: -13, y: 39 }, { x: -26, y: 53 }, { x: -34, y: 49 }, 20, 0, 301, 0, 0, 0);
-        addCurve({ x: 2, y: 27 }, { x: 13, y: 39 }, { x: 26, y: 53 }, { x: 34, y: 49 }, 20, 0, 331, 0, 0, 0);
+        [-1, 1].forEach((mirror) => {
+          addEdge({ x: 1, y: 13 }, { x: 5, y: 19 }, { mirror, phase: mirror > 0 ? 431 : 461, spacing: 2 });
+          addEdge({ x: 5, y: 19 }, { x: 8, y: 23 }, { mirror, phase: mirror > 0 ? 441 : 471, spacing: 2 });
+          pushParticle(mirror * 8, 23, 0, mirror > 0 ? 451 : 481, 0, 0, 0, 0);
+          butterflyParticles[butterflyParticles.length - 1].glint = true;
+        });
 
-        // 翅膀从蝶身向外渐变：身体根部纯白，翅面中段电光青蓝，外缘霓虹粉紫。
+        // 水晶配色：翅根纯白 → 冰青 → 外缘淡紫蓝；高光为纯白，蝶身为冰白。
         const wingInner = new THREE.Color('#ffffff');
-        const wingMid = new THREE.Color('#00e5ff');
-        const wingOuter = new THREE.Color('#ff007f');
+        const wingMid = new THREE.Color('#aef0ff');
+        const wingOuter = new THREE.Color('#bba8ff');
+        const glintColor = new THREE.Color('#ffffff');
+        const bodyColor = new THREE.Color('#e6f9ff');
         const mixWingColor = (outerProgress) => {
           const color = new THREE.Color();
-          if (outerProgress < .52) {
-            color.copy(wingInner).lerp(wingMid, outerProgress / .52);
+          if (outerProgress < .5) {
+            color.copy(wingInner).lerp(wingMid, outerProgress / .5);
           } else {
-            color.copy(wingMid).lerp(wingOuter, (outerProgress - .52) / .48);
+            color.copy(wingMid).lerp(wingOuter, (outerProgress - .5) / .5);
           }
           return color;
         };
 
         butterflyParticles.forEach((particle) => {
-          if (!particle.side || !particle.wingType) return;
-          const rootX = 7;
-          const distanceFromRoot = Math.hypot(Math.abs(particle.x) - rootX, particle.y - particle.hingeY);
-          const wingSpan = particle.wingType === 1 ? 84 : 62;
-          const outerProgress = Math.min(1, Math.max(0, distanceFromRoot / wingSpan));
-          particle.color = mixWingColor(outerProgress);
+          if (particle.glint) {
+            particle.color = glintColor;
+            return;
+          }
+          if (!particle.side || !particle.wingType) {
+            particle.color = bodyColor.clone().multiplyScalar(particle.tone ?? 1);
+            return;
+          }
+          const wing = crystalWings[particle.wingType - 1];
+          const distanceFromRoot = Math.hypot(Math.abs(particle.x) - wingHingeX, particle.y - particle.hingeY);
+          const outerProgress = Math.min(1, Math.max(0, distanceFromRoot / wing.span));
+          particle.color = mixWingColor(outerProgress).multiplyScalar(particle.tone ?? 1);
         });
 
         const particleCount = butterflyParticles.length;
@@ -1387,7 +1439,8 @@
           fragmentShader: particleFragmentShader,
         });
         // 外层只扩大低透明光雾，核心仍由独立材质保持清晰。
-        const glowMaterial = makeParticleMaterial(12, .10);
+        // 蝴蝶缩小后粒子更密，光晕点从 12px 收到 9px，避免叠加成一团白雾。
+        const glowMaterial = makeParticleMaterial(9, .10);
         const coreMaterial = makeParticleMaterial(1.8, .94);
         const butterflyGlowPoints = new THREE.Points(butterflyGeometry, glowMaterial);
         const butterflyCorePoints = new THREE.Points(butterflyGeometry, coreMaterial);
@@ -1603,7 +1656,7 @@
             const flapAngle = particle.side ? easedFlap * (flapAmplitude * Math.PI / 180) * particle.side : 0;
             const flapCos = Math.cos(flapAngle);
             const flapSin = Math.sin(flapAngle);
-            const hingeX = particle.side ? particle.side * 5 : 0;
+            const hingeX = particle.side ? particle.side * wingHingeX : 0;
             const openScale = particle.side ? 1 - Math.abs(easedFlap) * .08 : 1;
             const localX = particle.side ? hingeX + (particle.x - hingeX) * flapCos * openScale - particle.z * flapSin : particle.x;
             const localZ = particle.side ? particle.x * flapSin + particle.z * flapCos : particle.z;
