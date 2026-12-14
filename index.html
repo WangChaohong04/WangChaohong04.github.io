@@ -6,8 +6,8 @@
     <title>Welcome — Wang Chaohong</title>
     <script src="https://cdn.tailwindcss.com"></script>
     <script src="https://cdn.jsdelivr.net/npm/three@0.159.0/build/three.min.js"></script>
-    <script crossorigin src="https://unpkg.com/react@18/umd/react.development.js"></script>
-    <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.development.js"></script>
+    <script crossorigin src="https://unpkg.com/react@18.3.1/umd/react.production.min.js"></script>
+    <script crossorigin src="https://unpkg.com/react-dom@18.3.1/umd/react-dom.production.min.js"></script>
     <style>
       :root { color-scheme: light; }
       * { box-sizing: border-box; }
@@ -566,24 +566,33 @@
       .letter-swap-char {
         position: relative;
         display: inline-block;
-        height: 1em;
+        /* 多出的 .2em 给 g、y 等字母的下伸部分留空间；负 margin 让排版高度仍是 1em。 */
+        height: 1.2em;
+        margin-bottom: -.2em;
         min-width: .18em;
         overflow: hidden;
         vertical-align: bottom;
       }
-      .letter-swap-measure { display: block; visibility: hidden; white-space: pre; }
-      .letter-swap-glyph {
-        position: absolute;
-        inset: 0;
+      /* 当前字母留在文档流里撑出宽度；DOM 中每个字母只有这一份文字，复制、搜索引擎和读屏都只读到一次。 */
+      .letter-swap-glyph,
+      .letter-swap-char::after {
         display: block;
+        white-space: pre;
         transform: translateY(0%);
         backface-visibility: hidden;
       }
-      .letter-swap-glyph.next { transform: translateY(105%); }
-      .letter-swap.is-active .letter-swap-glyph.current { animation: letter-swap-out var(--swap-duration) cubic-bezier(.76,0,.24,1) var(--swap-delay) both; }
-      .letter-swap.is-active .letter-swap-glyph.next { animation: letter-swap-in var(--swap-duration) cubic-bezier(.76,0,.24,1) var(--swap-delay) both; }
-      .letter-swap.is-reverse.is-active .letter-swap-glyph.current { animation-name: letter-swap-out-reverse; }
-      .letter-swap.is-reverse.is-active .letter-swap-glyph.next { animation-name: letter-swap-in-reverse; }
+      .letter-swap-glyph { position: relative; }
+      /* 翻转进来的第二个字母用伪元素绘制，不进入文本内容。 */
+      .letter-swap-char::after {
+        content: attr(data-char);
+        position: absolute;
+        inset: 0;
+        transform: translateY(105%);
+      }
+      .letter-swap.is-active .letter-swap-glyph { animation: letter-swap-out var(--swap-duration) cubic-bezier(.76,0,.24,1) var(--swap-delay) both; }
+      .letter-swap.is-active .letter-swap-char::after { animation: letter-swap-in var(--swap-duration) cubic-bezier(.76,0,.24,1) var(--swap-delay) both; }
+      .letter-swap.is-reverse.is-active .letter-swap-glyph { animation-name: letter-swap-out-reverse; }
+      .letter-swap.is-reverse.is-active .letter-swap-char::after { animation-name: letter-swap-in-reverse; }
       @keyframes letter-swap-out { from { transform: translateY(0%); } to { transform: translateY(-105%); } }
       @keyframes letter-swap-in { from { transform: translateY(105%); } to { transform: translateY(0%); } }
       @keyframes letter-swap-out-reverse { from { transform: translateY(0%); } to { transform: translateY(105%); } }
@@ -595,7 +604,8 @@
       }
       @media (prefers-reduced-motion: reduce) {
         .welcome-shell { transition: none; }
-        .letter-swap.is-active .letter-swap-glyph { animation: none; }
+        .letter-swap.is-active .letter-swap-glyph,
+        .letter-swap.is-active .letter-swap-char::after { animation: none; }
       }
       .cat-wrap {
         position: absolute;
@@ -1860,23 +1870,21 @@
           speed = 520,
           charSpacing = '0em',
           className = '',
-          ariaLabel = text,
         }) {
           const [active, setActive] = useState(false);
           const [cycle, setCycle] = useState(0);
           const reverse = direction === 'ping-pong' && cycle % 2 === 1;
           const chars = Array.from(text);
           const escapeHtml = (value) => value.replace(/[&<>\"']/g, (match) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '\"': '&quot;', "'": '&#39;' }[match]));
+          // 每个字母只输出一份真实文字；翻转动画的第二份由 CSS ::after 读取 data-char 绘制。
           const glyphMarkup = chars.map((char, index) => {
             const safeChar = char === ' ' ? '&nbsp;' : escapeHtml(char);
             const margin = index === chars.length - 1 ? 0 : charSpacing;
-            return `<span class="letter-swap-char" style="--swap-delay:${index * 42}ms;margin-right:${margin}"><span class="letter-swap-measure" aria-hidden="true">${safeChar}</span><span class="letter-swap-glyph current">${safeChar}</span><span class="letter-swap-glyph next" aria-hidden="true">${safeChar}</span></span>`;
+            return `<span class="letter-swap-char" data-char="${safeChar}" style="--swap-delay:${index * 42}ms;margin-right:${margin}"><span class="letter-swap-glyph">${safeChar}</span></span>`;
           }).join('');
           return h('span', {
             className: `letter-swap ui-interactive ${active ? 'is-active' : ''} ${reverse ? 'is-reverse' : ''} ${className}`,
             style: { '--swap-duration': `${speed}ms`, '--char-spacing': charSpacing },
-            role: 'text',
-            'aria-label': ariaLabel,
             onMouseEnter: () => { setCycle((value) => value + 1); setActive(true); },
             onMouseLeave: () => setActive(false),
             onFocus: () => { setCycle((value) => value + 1); setActive(true); },
